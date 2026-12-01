@@ -180,9 +180,23 @@ def clear_failures(ip):
         _failures.pop(ip, None)
 
 
+AUTH_HEADER = "X-authentik-username"
+
+
+def auth_header_user():
+    """Username from Authentik forward auth, or None when not trusted/absent."""
+    if not CONFIG.get("trust_auth_header"):
+        return None
+    return (request.headers.get(AUTH_HEADER) or "").strip() or None
+
+
 @app.before_request
 def require_login():
     """Everything except login needs a session."""
+    user = auth_header_user()
+    if user:
+        session["authed"] = True
+        session["user"] = user
     if request.endpoint in ("login", "static") or request.path == "/login":
         return None
     if not session.get("authed"):
