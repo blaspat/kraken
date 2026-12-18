@@ -3,8 +3,11 @@
 import hmac
 import json
 import os
+import re
 import time
 import threading
+import html
+from urllib.parse import quote_plus
 import requests
 from flask import Flask, request, jsonify, render_template, session, redirect, url_for
 from trackers import DEFAULT_TRACKERS, append_trackers, maintain_pool, pool_loop, POOL_LOCK
@@ -39,6 +42,27 @@ APIBASES = [
     "https://apibay.org",
     "https://apibay.qx.is",
 ]
+# apibay.org now sits behind a Cloudflare challenge (403) and apibay.qx.is
+# fails TLS, so fall back to scraping the search page of mirrors that still
+# serve HTML. Field shape matches the apibay JSON so the UI is unchanged.
+HTMLMIRRORS = [
+    "https://thepiratebay.party",
+    "https://tpb.party",
+    "https://piratebayproxy.live",
+    "https://piratebay.live",
+]
+BROWSER_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+_SIZE_UNITS = {
+    "B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4,
+    "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4,
+}
+_RESULT_ANCHOR = re.compile(
+    r'href="(?:https?://[^"/]+)?/torrent/(\d+)/[^"]*"[^>]*title="Details for ([^"]*)"'
+)
+_RIGHT_CELL = re.compile(r'<td[^>]*align="right"[^>]*>([^<]+)</td>')
 TR_RPC = "http://127.0.0.1:9091/transmission/rpc"
 _session_id = None
 
@@ -83,6 +107,57 @@ def human_size(n):
 # Torrent ids we already tried to re-adopt since process start: one walk, no retries.
 _TRIED_ADOPT = set()
 
+
+
+def parse_size(text):
+    """'2.65 GiB' -> bytes.  Returns 0 when unparseable."""
+    text = (text or "").replace("\xa0", " ").strip()
+    m = re.match(r"([\d.]+)\s*([A-Za-z]+)", text)
+    if not m:
+        return 0
+    try:
+        return int(float(m.group(1)) * _SIZE_UNITS.get(m.group(2), 1))
+    except ValueError:
+        return 0
+
+
+def parse_tpb_html(text):
+    """Extract results from a TPB mirror's HTML search page.
+
+    Returns dicts in the same shape as the apibay /q.php JSON rows.
+    """
+    results = []
+    for m in _RESULT_ANCHOR.finditer(text):
+        nxt = _RESULT_ANCHOR.search(text, m.end())
+        seg = text[m.start(): nxt.start() if nxt else len(text)]
+        mag = re.search(r'href="(magnet:[^"]+)"', seg)
+        if not mag:
+            continue
+        magnet = html.unescape(mag.group(1))
+        ih = re.search(r"xt=urn:btih:([0-9A-Fa-f]{32,40})", magnet)
+        if not ih:
+            continue
+        cells = [html.unescape(c).strip() for c in _RIGHT_CELL.findall(seg)]
+        size = parse_size(cells[0]) if cells else 0
+        seeders = int(cells[1]) if len(cells) > 1 and cells[1].isdigit() else 0
+        leechers = int(cells[2]) if len(cells) > 2 and cells[2].isdigit() else 0
+        before = text[max(0, m.start() - 600):m.start()]
+        cats = re.findall(r"/browse/(\d+)", before)
+        date = re.search(r"<td>(\d{2}-\d{2}(?:&nbsp;[\d:]+|&nbsp;\d{4}))</td>", seg)
+        name = html.unescape(m.group(2))
+        results.append({
+            "id": m.group(1),
+            "name": name,
+            "size": size,
+            "size_h": human_size(size),
+            "seeders": seeders,
+            "leechers": leechers,
+            "added": date.group(1).replace("&nbsp;", " ") if date else None,
+            "category": cats[-1] if cats else None,
+            "trusted": None,
+            "magnet": f"magnet:?xt=urn:btih:{ih.group(1)}&dn={requests.utils.quote(name)}",
+        })
+    return results
 
 def _find_named(filename, roots):
     """Exact basename match anywhere under one of the roots, first hit wins."""
@@ -257,7 +332,8 @@ def search():
     errors = []
     for base in APIBASES:
         try:
-            r = requests.get(f"{base}/q.php", params={"q": q, "cat": cat}, timeout=15)
+            r = requests.get(f"{base}/q.php", params={"q": q, "cat": cat},
+                             headers={"User-Agent": BROWSER_UA}, timeout=15)
             data = r.json()
             if not isinstance(data, list):
                 errors.append(f"{base}: non-list response")
@@ -283,6 +359,17 @@ def search():
                     "magnet": f"magnet:?xt=urn:btih:{ih}&dn={requests.utils.quote(name)}",
                 })
             return jsonify({"source": base, "results": results})
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{base}: {e}")
+    for base in HTMLMIRRORS:
+        try:
+            url = f"{base}/search/{quote_plus(q)}/1/99/{cat}"
+            r = requests.get(url, headers={"User-Agent": BROWSER_UA}, timeout=20)
+            r.raise_for_status()
+            results = parse_tpb_html(r.text)
+            if results:
+                return jsonify({"source": base + " (html)", "results": results})
+            errors.append(f"{base}: no results parsed")
         except Exception as e:  # noqa: BLE001
             errors.append(f"{base}: {e}")
     return jsonify({"error": "; ".join(errors), "results": []}), 502
